@@ -64,6 +64,14 @@
         .replace(/'/g, '&#39;');
     }
 
+    const PRODUCTION_VIEWER_URL = 'https://imotofuki.github.io/Manual-app/';
+    function getShareUrl() {
+      if (location.hostname === 'localhost' || location.hostname === '127.0.0.1' || location.protocol === 'file:') {
+        return `${PRODUCTION_VIEWER_URL}${location.search}`;
+      }
+      return location.href;
+    }
+
     function formatTime(sec) {
       if (!Number.isFinite(sec) || sec < 0) return '00:00';
       const m = Math.floor(sec / 60);
@@ -211,10 +219,16 @@ const SUPABASE_ANON_KEY = '...';</pre>
               <h1 class="text-2xl font-bold tracking-tight cursor-pointer" onclick="navigate('')">ManualFlow Viewer</h1>
               <p class="text-xs text-slate-500">マニュアル閲覧専用ページ</p>
             </div>
-            ${(userId || keyword) ? `
-              <button onclick="navigate('')" class="text-xs px-3 py-1.5 bg-white border rounded-lg hover:bg-slate-50">
-                ← トップ一覧へ戻る
-              </button>` : ''}
+            <div class="flex items-center gap-2">
+              ${userId ? `
+                <button id="btn-copy-user-url" class="text-xs px-3 py-1.5 bg-white border rounded-lg hover:bg-slate-50">
+                  🔗 このユーザーURLコピー
+                </button>` : ''}
+              ${(userId || keyword) ? `
+                <button onclick="navigate('')" class="text-xs px-3 py-1.5 bg-white border rounded-lg hover:bg-slate-50">
+                  ← トップ一覧へ戻る
+                </button>` : ''}
+            </div>
           </header>
 
           <!-- 検索ボックス（プロジェクトID / 作成者ID / キーワード） -->
@@ -249,6 +263,12 @@ const SUPABASE_ANON_KEY = '...';</pre>
           </section>
         </div>
       `;
+
+            document.getElementById('btn-copy-user-url')?.addEventListener('click', () => {
+        navigator.clipboard?.writeText(getShareUrl()).catch(() => {});
+        const b = document.getElementById('btn-copy-user-url');
+        if (b) { b.textContent = '✓ コピーしました'; setTimeout(() => { b.textContent = '🔗 このユーザーURLコピー'; }, 2000); }
+      });
 
       // 検索処理（プロジェクトID / 作成者ID 自動判別）
       document.getElementById('search-form')?.addEventListener('submit', async (e) => {
@@ -529,7 +549,7 @@ const SUPABASE_ANON_KEY = '...';</pre>
         });
 
         document.getElementById('btn-copy-url')?.addEventListener('click', () => {
-          navigator.clipboard?.writeText(location.href).catch(() => {});
+          navigator.clipboard?.writeText(getShareUrl()).catch(() => {});
           const b = document.getElementById('btn-copy-url');
           if (b) { b.textContent = '✓ コピーしました'; setTimeout(() => { b.textContent = '🔗 共有URLコピー'; }, 2000); }
         });
