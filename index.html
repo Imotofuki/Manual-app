@@ -1,0 +1,660 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ManualFlow Viewer - マニュアル閲覧</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <style>
+    body {
+      background-color: #f8fafc;
+      color: #0f172a;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    /* 横長: 左に動画、右に補足テキスト */
+    .viewer-split {
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+      gap: 1.25rem;
+      align-items: start;
+    }
+    .notes-panel {
+      max-height: 75vh;
+      overflow-y: auto;
+    }
+    /* 画面幅が狭い、または縦長 (高さ >= 幅) になったら上下配置に切り替え */
+    @media (max-width: 900px), (max-aspect-ratio: 1/1) {
+      .viewer-split {
+        grid-template-columns: 1fr;
+      }
+      .notes-panel {
+        max-height: none;
+        overflow-y: visible;
+      }
+    }
+  </style>
+</head>
+<body class="min-h-screen">
+  <div id="app" class="max-w-7xl mx-auto p-4 md:p-6">
+    <div class="p-12 text-center text-slate-500 text-sm">読み込み中...</div>
+  </div>
+
+  <script>
+    // =========================================================================
+    // ★ ここに .env.local の Supabase 接続情報をコピペしてください ★
+    // =========================================================================
+    const SUPABASE_URL = 'https://biuqufhkonvymruxlhhy.supabase.co';
+    const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImJpdXF1Zmhrb252eW1ydXhsaGh5Iiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc5Nzc4NDQwOCwiZXhwIjoyMTEzMzYwNDA4fQ.lQX_vS_mqucSzbjV3mO-c-VVK5K_whDoNjYFBySQirI';
+    // =========================================================================
+
+    const isConfigured =
+      SUPABASE_URL.startsWith('http') &&
+      SUPABASE_ANON_KEY.length > 20 &&
+      !SUPABASE_ANON_KEY.includes('ここに');
+
+    const db = isConfigured ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY) : null;
+
+    function esc(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function formatTime(sec) {
+      if (!Number.isFinite(sec) || sec < 0) return '00:00';
+      const m = Math.floor(sec / 60);
+      const s = Math.floor(sec % 60);
+      return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    }
+
+    function isUuid(str) {
+      return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(str.trim());
+    }
+
+    function navigate(queryStr) {
+      const url = queryStr ? `${location.pathname}${queryStr}` : location.pathname;
+      history.pushState(null, '', url);
+      renderRoute();
+    }
+    window.addEventListener('popstate', renderRoute);
+
+    // YouTube プレイヤー状態管理
+    let ytPlayer = null;
+    let ytTimer = null;
+    let ytReadyCallbacks = [];
+    let isYtApiLoaded = false;
+    let currentPlaybackRate = 1;
+    let isSeeking = false;
+    let currentNotes = [];
+
+    function loadYouTubeAPI(cb) {
+      if (window.YT && window.YT.Player) {
+        cb();
+        return;
+      }
+      ytReadyCallbacks.push(cb);
+      if (!isYtApiLoaded) {
+        isYtApiLoaded = true;
+        const tag = document.createElement('script');
+        tag.src = 'https://www.youtube.com/iframe_api';
+        document.head.appendChild(tag);
+        window.onYouTubeIframeAPIReady = () => {
+          const cbs = [...ytReadyCallbacks];
+          ytReadyCallbacks = [];
+          cbs.forEach((fn) => fn());
+        };
+      }
+    }
+
+    function cleanupPlayer() {
+      if (ytTimer) { clearInterval(ytTimer); ytTimer = null; }
+      if (ytPlayer) {
+        try { ytPlayer.destroy(); } catch {}
+        ytPlayer = null;
+      }
+    }
+
+    async function renderRoute() {
+      cleanupPlayer();
+      const app = document.getElementById('app');
+
+      if (!db) {
+        app.innerHTML = `
+          <div class="max-w-xl mx-auto mt-10 bg-white border border-amber-300 rounded-xl p-6 space-y-3">
+            <h1 class="text-lg font-bold text-amber-900">Supabase の接続情報が未設定です</h1>
+            <p class="text-sm text-slate-600">
+              <code class="bg-slate-100 px-1.5 py-0.5 rounded">index.html</code> をメモ帳やエディタで開き、先頭付近にある以下の2行に <code class="bg-slate-100 px-1.5 py-0.5 rounded">.env.local</code> の値を貼り付けて保存してください。
+            </p>
+            <pre class="bg-slate-900 text-slate-100 p-3 rounded-lg text-xs overflow-x-auto">const SUPABASE_URL = '...';
+const SUPABASE_ANON_KEY = '...';</pre>
+          </div>`;
+        return;
+      }
+
+      const params = new URLSearchParams(location.search);
+      const projectId = params.get('project');
+      const userId = params.get('user');
+      const keyword = params.get('q');
+
+      if (projectId) {
+        await renderProjectView(projectId);
+      } else {
+        await renderSearchAndListView(userId, keyword);
+      }
+    }
+
+    // =========================================================================
+    // 1. トップ・検索・作成者別一覧画面
+    // =========================================================================
+    async function renderSearchAndListView(userId, keyword) {
+      const app = document.getElementById('app');
+      app.innerHTML = `<div class="p-12 text-center text-slate-500 text-sm">読み込み中...</div>`;
+
+      let userInfo = null;
+      if (userId) {
+        const { data: u } = await db.from('app_users').select('id, name').eq('id', userId).single();
+        userInfo = u || { id: userId, name: 'ユーザー' };
+      }
+
+      let query = db
+        .from('projects')
+        .select('id, user_id, title, description, visibility, created_at, app_users(name)')
+        .eq('visibility', 'public')
+        .order('created_at', { ascending: false });
+
+      if (userId) {
+        query = query.eq('user_id', userId);
+      } else if (keyword) {
+        query = query.ilike('title', `%${keyword}%`);
+      }
+
+      const { data: projects, error } = await query;
+
+      if (error) {
+        app.innerHTML = `<div class="max-w-3xl mx-auto bg-rose-50 border border-rose-200 text-rose-800 p-6 rounded-xl text-sm">エラー: ${esc(error.message)}</div>`;
+        return;
+      }
+
+      const cards = (!projects || projects.length === 0)
+        ? `<div class="bg-white border rounded-xl p-10 text-center text-sm text-slate-500">該当する公開プロジェクトが見つかりませんでした。</div>`
+        : projects.map((p) => `
+            <div class="bg-white border rounded-xl p-4 hover:border-blue-400 transition flex flex-wrap items-center justify-between gap-4">
+              <div class="min-w-0 flex-1">
+                <div class="flex flex-wrap items-center gap-2 mb-1">
+                  <span class="text-[11px] bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full font-medium">公開</span>
+                  <button onclick="navigate('?user=${esc(p.user_id)}')" class="text-xs text-slate-500 hover:text-blue-600 hover:underline">
+                    作成者: ${esc(p.app_users?.name || 'ユーザー')}
+                  </button>
+                  <span class="text-[11px] text-slate-400 font-mono">ID: ${esc(p.id)}</span>
+                </div>
+                <h2 class="font-bold text-base truncate">${esc(p.title)}</h2>
+                ${p.description ? `<p class="text-xs text-slate-500 mt-1 line-clamp-2">${esc(p.description)}</p>` : ''}
+              </div>
+              <button onclick="navigate('?project=${esc(p.id)}')" class="shrink-0 px-4 py-2 bg-slate-900 text-white hover:bg-blue-600 rounded-lg text-sm font-medium transition">
+                閲覧する →
+              </button>
+            </div>
+          `).join('');
+
+      let subTitle = '公開されているマニュアル一覧';
+      if (userInfo) subTitle = `${esc(userInfo.name)} が作成した公開プロジェクト一覧`;
+      else if (keyword) subTitle = `「${esc(keyword)}」の検索結果`;
+
+      app.innerHTML = `
+        <div class="max-w-4xl mx-auto space-y-6">
+          <header class="flex flex-wrap items-center justify-between gap-4 border-b pb-4">
+            <div>
+              <h1 class="text-2xl font-bold tracking-tight cursor-pointer" onclick="navigate('')">ManualFlow Viewer</h1>
+              <p class="text-xs text-slate-500">マニュアル閲覧専用ページ</p>
+            </div>
+            ${(userId || keyword) ? `
+              <button onclick="navigate('')" class="text-xs px-3 py-1.5 bg-white border rounded-lg hover:bg-slate-50">
+                ← トップ一覧へ戻る
+              </button>` : ''}
+          </header>
+
+          <!-- 検索ボックス（プロジェクトID / 作成者ID / キーワード） -->
+          <section class="bg-white border rounded-xl p-5 space-y-3 shadow-sm">
+            <label class="block text-sm font-semibold text-slate-800">
+              プロジェクト検索（プロジェクトID または 作成者ID を入力）
+            </label>
+            <form id="search-form" class="flex flex-wrap gap-2">
+              <input
+                id="search-input"
+                type="text"
+                value="${esc(keyword || userId || '')}"
+                placeholder="プロジェクトID または 作成者ID（UUID）を入力..."
+                class="flex-1 min-w-[240px] border rounded-lg px-3.5 py-2 text-sm focus:border-blue-500 outline-none font-mono"
+              />
+              <button type="submit" class="px-5 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700 transition">
+                検索
+              </button>
+            </form>
+            <div id="search-error" class="hidden text-xs text-rose-600 bg-rose-50 border border-rose-200 px-3 py-2 rounded-lg"></div>
+            <p class="text-[11px] text-slate-500">
+              ※プロジェクトIDを入力すると「限定公開」のプロジェクトも直接開けます。作成者IDを入力するとその人が作成した公開プロジェクト一覧を表示します（名前キーワード検索も可）。
+            </p>
+          </section>
+
+          <section class="space-y-3">
+            <div class="flex items-center justify-between">
+              <h2 class="font-semibold text-sm text-slate-700">${subTitle}</h2>
+              ${userInfo ? `<span class="text-xs text-slate-400 font-mono">作成者ID: ${esc(userInfo.id)}</span>` : ''}
+            </div>
+            ${cards}
+          </section>
+        </div>
+      `;
+
+      // 検索処理（プロジェクトID / 作成者ID 自動判別）
+      document.getElementById('search-form')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const inputEl = document.getElementById('search-input');
+        const errEl = document.getElementById('search-error');
+        const val = (inputEl?.value || '').trim();
+        errEl.classList.add('hidden');
+
+        if (!val) {
+          navigate('');
+          return;
+        }
+
+        if (isUuid(val)) {
+          // 1. まずプロジェクトIDとして検索
+          const { data: proj } = await db
+            .from('projects')
+            .select('id, visibility')
+            .eq('id', val)
+            .maybeSingle();
+
+          if (proj) {
+            if (proj.visibility === 'private') {
+              errEl.textContent = 'このプロジェクトは「非公開」に設定されているため閲覧できません。';
+              errEl.classList.remove('hidden');
+              return;
+            }
+            navigate(`?project=${encodeURIComponent(proj.id)}`);
+            return;
+          }
+
+          // 2. 次に作成者ID（ユーザーID）として検索
+          const { data: usr } = await db
+            .from('app_users')
+            .select('id')
+            .eq('id', val)
+            .maybeSingle();
+
+          if (usr) {
+            navigate(`?user=${encodeURIComponent(usr.id)}`);
+            return;
+          }
+
+          errEl.textContent = '指定されたIDに一致するプロジェクト、または作成者が見つかりませんでした。';
+          errEl.classList.remove('hidden');
+        } else {
+          // UUID以外はタイトルキーワード検索
+          navigate(`?q=${encodeURIComponent(val)}`);
+        }
+      });
+    }
+
+    // =========================================================================
+    // 2. プロジェクト閲覧画面（左: 動画 / 右: 補足テキスト、縦長時は上下）
+    // =========================================================================
+    async function renderProjectView(projectId) {
+      const app = document.getElementById('app');
+      app.innerHTML = `<div class="p-12 text-center text-slate-500 text-sm">マニュアルを読み込み中...</div>`;
+
+      if (!isUuid(projectId)) {
+        app.innerHTML = `
+          <div class="max-w-xl mx-auto bg-white border rounded-xl p-8 text-center space-y-4">
+            <p class="text-rose-600 font-semibold">無効なプロジェクトIDです。</p>
+            <button onclick="navigate('')" class="px-4 py-2 bg-slate-900 text-white rounded-lg text-sm">トップへ戻る</button>
+          </div>`;
+        return;
+      }
+
+      const { data: project, error: projErr } = await db
+        .from('projects')
+        .select('*, app_users(name)')
+        .eq('id', projectId)
+        .maybeSingle();
+
+      if (projErr || !project) {
+        app.innerHTML = `
+          <div class="max-w-xl mx-auto bg-white border rounded-xl p-8 text-center space-y-4">
+            <p class="text-rose-600 font-semibold">プロジェクトが見つかりません。</p>
+            <button onclick="navigate('')" class="px-4 py-2 bg-slate-900 text-white rounded-lg text-sm">トップへ戻る</button>
+          </div>`;
+        return;
+      }
+
+      if (project.visibility === 'private') {
+        app.innerHTML = `
+          <div class="max-w-xl mx-auto bg-white border rounded-xl p-8 text-center space-y-4">
+            <p class="text-slate-700 font-semibold">このプロジェクトは「非公開」のため閲覧できません。</p>
+            <button onclick="navigate('')" class="px-4 py-2 bg-slate-900 text-white rounded-lg text-sm">トップへ戻る</button>
+          </div>`;
+        return;
+      }
+
+      const { data: chapters } = await db
+        .from('chapters')
+        .select('*')
+        .eq('project_id', projectId)
+        .order('sort_order', { ascending: true });
+
+      const chapList = chapters || [];
+      let manList = [];
+      if (chapList.length > 0) {
+        const { data: mans } = await db
+          .from('manuals')
+          .select('*')
+          .in('chapter_id', chapList.map((c) => c.id))
+          .order('sort_order', { ascending: true });
+        manList = mans || [];
+      }
+
+      // 連番付きのフラットリスト
+      const orderedManuals = [];
+      chapList.forEach((c, cIdx) => {
+        const ms = manList.filter((m) => m.chapter_id === c.id).sort((a, b) => a.sort_order - b.sort_order);
+        ms.forEach((m, mIdx) => {
+          orderedManuals.push({
+            ...m,
+            chapterTitle: `${cIdx + 1}. ${c.title}`,
+            numLabel: `${cIdx + 1}-${mIdx + 1}`,
+          });
+        });
+      });
+
+      let selectedId = orderedManuals[0]?.id || null;
+      let tocOpen = true;
+
+      function renderShell() {
+        const current = orderedManuals.find((m) => m.id === selectedId) || null;
+        const currentIdx = orderedManuals.findIndex((m) => m.id === selectedId);
+        const prevManual = currentIdx > 0 ? orderedManuals[currentIdx - 1] : null;
+        const nextManual = currentIdx >= 0 && currentIdx + 1 < orderedManuals.length ? orderedManuals[currentIdx + 1] : null;
+        currentNotes = current ? [...(current.notes || [])].sort((a, b) => a.timestamp_sec - b.timestamp_sec) : [];
+
+        // 目次リスト（チャプター＞マニュアル）
+        const tocHtml = chapList.map((c, cIdx) => {
+          const ms = orderedManuals.filter((m) => m.chapter_id === c.id);
+          return `
+            <div class="space-y-1.5">
+              <div class="text-xs font-bold text-slate-700">${cIdx + 1}. ${esc(c.title)}</div>
+              <div class="flex flex-wrap gap-1.5">
+                ${ms.map((m) => `
+                  <button data-manual-id="${esc(m.id)}" class="manual-nav-btn px-3 py-1.5 rounded-lg text-xs font-medium transition ${
+                    m.id === selectedId
+                      ? 'bg-blue-600 text-white shadow-sm'
+                      : 'bg-slate-100 hover:bg-slate-200 text-slate-800'
+                  }">
+                    ${esc(m.numLabel)}. ${esc(m.title)}
+                  </button>
+                `).join('') || '<span class="text-[11px] text-slate-400">マニュアルなし</span>'}
+              </div>
+            </div>
+          `;
+        }).join('');
+
+        // 補足ノートHTML
+        const notesHtml = currentNotes.length === 0
+          ? `<div class="p-8 text-center text-xs text-slate-400">補足テキストはありません。</div>`
+          : currentNotes.map((n, idx) => `
+              <div id="note-row-${idx}" class="note-row flex items-start gap-3 p-3.5 transition hover:bg-amber-50/60">
+                <button onclick="seekVideo(${Number(n.timestamp_sec)})" class="w-20 shrink-0 px-2 py-1 bg-blue-50 text-blue-700 hover:bg-blue-100 rounded font-mono text-xs font-semibold text-center" title="この秒数へジャンプ">
+                  ⏱ ${formatTime(n.timestamp_sec)}
+                </button>
+                <p class="text-sm whitespace-pre-wrap leading-relaxed flex-1 text-slate-800">${esc(n.text)}</p>
+              </div>
+            `).join('');
+
+        // メイン領域（左：動画、右：補足テキスト / 縦長時は上下）
+        const viewerHtml = !current
+          ? `<div class="bg-white border rounded-xl p-12 text-center text-slate-500 text-sm">このプロジェクトにはまだマニュアルがありません。</div>`
+          : `
+            <div class="space-y-4">
+              <!-- マニュアルタイトル & 前後移動 -->
+              <div class="bg-white border rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <span class="text-[11px] text-slate-500">${esc(current.chapterTitle)}</span>
+                  <h2 class="text-lg font-bold">${esc(current.numLabel)}. ${esc(current.title)}</h2>
+                </div>
+                <div class="flex items-center gap-2">
+                  <button ${prevManual ? `onclick="selectManual('${esc(prevManual.id)}')"` : 'disabled'} class="px-3 py-1.5 border rounded-lg text-xs font-medium hover:bg-slate-50 disabled:opacity-40">
+                    ← 前へ
+                  </button>
+                  <button ${nextManual ? `onclick="selectManual('${esc(nextManual.id)}')"` : 'disabled'} class="px-3 py-1.5 bg-slate-900 text-white rounded-lg text-xs font-medium hover:bg-blue-600 disabled:opacity-40">
+                    次へ →
+                  </button>
+                </div>
+              </div>
+
+              <!-- ★ 左: 動画 / 右: 補足テキスト（縦長で上下配置）★ -->
+              <div class="viewer-split">
+                <!-- 左カラム：動画プレイヤー -->
+                <div class="min-w-0">
+                  ${current.youtube_video_id ? `
+                    <div id="player-wrapper" class="w-full rounded-xl overflow-hidden bg-black shadow-sm border border-slate-800 flex flex-col">
+                      <div class="w-full aspect-video relative bg-black">
+                        <div id="yt-player-mount" class="w-full h-full pointer-events-none"></div>
+                        <div id="yt-click-layer" class="absolute inset-0 z-10 cursor-pointer" title="クリックで再生/一時停止"></div>
+                      </div>
+                      <div class="bg-slate-900 text-slate-100 px-3 py-2 flex items-center gap-2.5 select-none text-xs">
+                        <button id="btn-play" class="px-2 py-1 hover:bg-slate-700 rounded font-semibold">▶</button>
+                        <button id="btn-back10" class="px-2 py-1 hover:bg-slate-700 rounded font-mono">-10s</button>
+                        <input id="seek-bar" type="range" min="0" max="100" step="0.1" value="0" class="flex-1 h-1.5 accent-blue-500 cursor-pointer bg-slate-700 rounded-lg" />
+                        <span id="time-label" class="font-mono text-slate-300 shrink-0">00:00 / 00:00</span>
+                        <button id="btn-rate" class="px-2 py-1 hover:bg-slate-700 rounded font-mono font-semibold">1x</button>
+                        <button id="btn-mute" class="px-2 py-1 hover:bg-slate-700 rounded">🔊</button>
+                        <button id="btn-fs" class="px-2 py-1 hover:bg-slate-700 rounded">⛶</button>
+                      </div>
+                    </div>
+                  ` : `
+                    <div class="w-full aspect-video bg-slate-200 border rounded-xl flex items-center justify-center text-slate-500 text-sm">
+                      このマニュアルの動画はまだYouTubeに公開されていません
+                    </div>
+                  `}
+                </div>
+
+                <!-- 右カラム：補足テキスト（ノート） -->
+                <div class="min-w-0 border rounded-xl overflow-hidden bg-[#fffdf7] shadow-sm flex flex-col">
+                  <div class="bg-amber-50/80 border-b px-4 py-2.5 text-xs font-semibold text-amber-900 flex items-center justify-between shrink-0">
+                    <span>補足テキスト（秒数クリックでジャンプ）</span>
+                    <span>${currentNotes.length}件</span>
+                  </div>
+                  <div class="divide-y divide-amber-100 notes-panel">${notesHtml}</div>
+                </div>
+              </div>
+            </div>
+          `;
+
+        app.innerHTML = `
+          <div class="space-y-4">
+            <!-- プロジェクトヘッダー -->
+            <header class="bg-white border rounded-xl p-4 flex flex-wrap items-center justify-between gap-4">
+              <div class="flex items-center gap-3 min-w-0">
+                <button onclick="navigate('')" class="px-2.5 py-1.5 hover:bg-slate-100 rounded-lg text-slate-600 text-xs font-medium shrink-0">
+                  ← 検索・一覧
+                </button>
+                <div class="min-w-0">
+                  <h1 class="text-xl font-bold truncate">${esc(project.title)}</h1>
+                  ${project.description ? `<p class="text-xs text-slate-600 mt-0.5">${esc(project.description)}</p>` : ''}
+                  <div class="flex flex-wrap items-center gap-3 text-[11px] text-slate-500 mt-1">
+                    <button onclick="navigate('?user=${esc(project.user_id)}')" class="hover:text-blue-600 hover:underline">
+                      作成者: ${esc(project.app_users?.name || 'ユーザー')}
+                    </button>
+                    <span class="font-mono">作成者ID: ${esc(project.user_id)}</span>
+                    <span>${project.visibility === 'public' ? '公開' : '限定公開'}</span>
+                  </div>
+                </div>
+              </div>
+              <div class="flex items-center gap-2 shrink-0">
+                <button id="btn-toggle-toc" class="px-3 py-1.5 border rounded-lg text-xs font-medium hover:bg-slate-50">
+                  ${tocOpen ? '▲ 目次を閉じる' : '▼ 目次を開く'}
+                </button>
+                <button id="btn-copy-url" class="px-3 py-1.5 border rounded-lg text-xs font-medium hover:bg-slate-50">
+                  🔗 共有URLコピー
+                </button>
+              </div>
+            </header>
+
+            <!-- チャプター＆マニュアル目次バー（開閉式） -->
+            ${tocOpen ? `
+              <section class="bg-white border rounded-xl p-4 space-y-3">
+                <div class="text-xs font-semibold text-slate-500">チャプター & マニュアル目次</div>
+                <div class="space-y-2.5">${tocHtml || '<p class="text-xs text-slate-400">チャプターがありません</p>'}</div>
+              </section>
+            ` : ''}
+
+            <!-- メインビュー -->
+            ${viewerHtml}
+          </div>
+        `;
+
+        document.querySelectorAll('.manual-nav-btn').forEach((btn) => {
+          btn.addEventListener('click', () => selectManual(btn.getAttribute('data-manual-id')));
+        });
+
+        document.getElementById('btn-toggle-toc')?.addEventListener('click', () => {
+          tocOpen = !tocOpen;
+          cleanupPlayer();
+          renderShell();
+        });
+
+        document.getElementById('btn-copy-url')?.addEventListener('click', () => {
+          navigator.clipboard?.writeText(location.href).catch(() => {});
+          const b = document.getElementById('btn-copy-url');
+          if (b) { b.textContent = '✓ コピーしました'; setTimeout(() => { b.textContent = '🔗 共有URLコピー'; }, 2000); }
+        });
+
+        if (current?.youtube_video_id) {
+          mountYouTubePlayer(current.youtube_video_id);
+        }
+      }
+
+      window.selectManual = (id) => {
+        selectedId = id;
+        cleanupPlayer();
+        renderShell();
+      };
+
+      window.seekVideo = (sec) => {
+        if (ytPlayer?.seekTo) {
+          ytPlayer.seekTo(sec, true);
+          ytPlayer.playVideo?.();
+        }
+      };
+
+      function mountYouTubePlayer(videoId) {
+        currentPlaybackRate = 1;
+        loadYouTubeAPI(() => {
+          const mountEl = document.getElementById('yt-player-mount');
+          if (!mountEl) return;
+
+          ytPlayer = new window.YT.Player('yt-player-mount', {
+            videoId,
+            width: '100%',
+            height: '100%',
+            playerVars: { controls: 0, rel: 0, iv_load_policy: 3, playsinline: 1, disablekb: 1 },
+            events: {
+              onReady: (e) => {
+                const dur = e.target.getDuration?.() || 0;
+                const bar = document.getElementById('seek-bar');
+                if (bar && dur > 0) bar.max = String(dur);
+              },
+              onStateChange: (e) => {
+                const btn = document.getElementById('btn-play');
+                if (btn) btn.textContent = e.data === 1 ? '⏸' : '▶';
+              },
+            },
+          });
+
+          const toggle = () => {
+            if (!ytPlayer?.getPlayerState) return;
+            if (ytPlayer.getPlayerState() === 1) ytPlayer.pauseVideo();
+            else ytPlayer.playVideo();
+          };
+
+          document.getElementById('yt-click-layer')?.addEventListener('click', toggle);
+          document.getElementById('btn-play')?.addEventListener('click', toggle);
+          document.getElementById('btn-back10')?.addEventListener('click', () => {
+            const cur = ytPlayer?.getCurrentTime?.() || 0;
+            window.seekVideo(Math.max(0, cur - 10));
+          });
+
+          const bar = document.getElementById('seek-bar');
+          bar?.addEventListener('mousedown', () => { isSeeking = true; });
+          bar?.addEventListener('touchstart', () => { isSeeking = true; });
+          bar?.addEventListener('input', () => {
+            const label = document.getElementById('time-label');
+            const dur = ytPlayer?.getDuration?.() || 0;
+            if (label) label.textContent = `${formatTime(Number(bar.value))} / ${formatTime(dur)}`;
+          });
+          bar?.addEventListener('change', () => {
+            isSeeking = false;
+            window.seekVideo(Number(bar.value));
+          });
+
+          document.getElementById('btn-rate')?.addEventListener('click', (ev) => {
+            const rates = [1, 1.25, 1.5, 2];
+            currentPlaybackRate = rates[(rates.indexOf(currentPlaybackRate) + 1) % rates.length];
+            ytPlayer?.setPlaybackRate?.(currentPlaybackRate);
+            ev.target.textContent = `${currentPlaybackRate}x`;
+          });
+
+          document.getElementById('btn-mute')?.addEventListener('click', (ev) => {
+            if (!ytPlayer) return;
+            if (ytPlayer.isMuted?.()) {
+              ytPlayer.unMute();
+              ev.target.textContent = '🔊';
+            } else {
+              ytPlayer.mute();
+              ev.target.textContent = '🔇';
+            }
+          });
+
+          document.getElementById('btn-fs')?.addEventListener('click', () => {
+            const wrap = document.getElementById('player-wrapper');
+            if (!document.fullscreenElement) wrap?.requestFullscreen?.().catch(() => {});
+            else document.exitFullscreen?.().catch(() => {});
+          });
+
+          ytTimer = setInterval(() => {
+            if (isSeeking || !ytPlayer?.getCurrentTime) return;
+            const cur = ytPlayer.getCurrentTime() || 0;
+            const dur = ytPlayer.getDuration?.() || 0;
+            const barEl = document.getElementById('seek-bar');
+            const labelEl = document.getElementById('time-label');
+            if (barEl) {
+              if (dur > 0) barEl.max = String(dur);
+              barEl.value = String(cur);
+            }
+            if (labelEl) labelEl.textContent = `${formatTime(cur)} / ${formatTime(dur)}`;
+
+            // 現在の秒数に合う補足ノートをハイライト
+            let activeIdx = -1;
+            for (let i = 0; i < currentNotes.length; i++) {
+              if (currentNotes[i].timestamp_sec <= cur + 0.5) activeIdx = i;
+            }
+            document.querySelectorAll('.note-row').forEach((row, idx) => {
+              if (idx === activeIdx) row.classList.add('bg-amber-100/70');
+              else row.classList.remove('bg-amber-100/70');
+            });
+          }, 250);
+        });
+      }
+
+      renderShell();
+    }
+
+    renderRoute();
+  </script>
+</body>
+</html>
