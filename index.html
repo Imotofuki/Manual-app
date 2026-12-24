@@ -472,6 +472,7 @@ const SUPABASE_ANON_KEY = '...';</pre>
                         <input id="seek-bar" type="range" min="0" max="100" step="0.1" value="0" class="flex-1 h-1.5 accent-blue-500 cursor-pointer bg-slate-700 rounded-lg" />
                         <span id="time-label" class="font-mono text-slate-300 shrink-0">00:00 / 00:00</span>
                         <button id="btn-rate" class="px-2 py-1 hover:bg-slate-700 rounded font-mono font-semibold">1x</button>
+                        <button id="btn-cc" class="px-2 py-0.5 rounded font-mono font-bold text-[11px] border text-slate-400 border-slate-700 hover:bg-slate-700 hover:text-white" title="字幕をONにする">CC</button>
                         <button id="btn-mute" class="px-2 py-1 hover:bg-slate-700 rounded">🔊</button>
                         <button id="btn-fs" class="px-2 py-1 hover:bg-slate-700 rounded">⛶</button>
                       </div>
@@ -572,8 +573,27 @@ const SUPABASE_ANON_KEY = '...';</pre>
         }
       };
 
+      function applyCaptionState(player, enabled) {
+        if (!player) return;
+        try {
+          if (!enabled) {
+            player.setOption?.('captions', 'track', {});
+            player.unloadModule?.('captions');
+          } else {
+            player.loadModule?.('captions');
+            const tracks = player.getOption?.('captions', 'tracklist') || [];
+            if (Array.isArray(tracks) && tracks.length > 0) {
+              const ja = tracks.find((t) => t.languageCode === 'ja') || tracks[0];
+              player.setOption?.('captions', 'track', ja);
+            }
+          }
+        } catch {}
+      }
+
       function mountYouTubePlayer(videoId) {
         currentPlaybackRate = 1;
+        let captionsEnabled = false;
+
         loadYouTubeAPI(() => {
           const mountEl = document.getElementById('yt-player-mount');
           if (!mountEl) return;
@@ -582,16 +602,35 @@ const SUPABASE_ANON_KEY = '...';</pre>
             videoId,
             width: '100%',
             height: '100%',
-            playerVars: { controls: 0, rel: 0, iv_load_policy: 3, playsinline: 1, disablekb: 1 },
+            playerVars: {
+              controls: 0,
+              rel: 0,
+              iv_load_policy: 3,
+              cc_load_policy: 0,
+              playsinline: 1,
+              disablekb: 1,
+              ...(location.protocol.startsWith('http') ? { origin: location.origin } : {}),
+            },
             events: {
               onReady: (e) => {
+                try {
+                  const iframe = e.target.getIframe?.();
+                  if (iframe) iframe.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
+                } catch {}
                 const dur = e.target.getDuration?.() || 0;
                 const bar = document.getElementById('seek-bar');
                 if (bar && dur > 0) bar.max = String(dur);
+                applyCaptionState(e.target, captionsEnabled);
+              },
+              onApiChange: (e) => {
+                applyCaptionState(e.target, captionsEnabled);
               },
               onStateChange: (e) => {
                 const btn = document.getElementById('btn-play');
                 if (btn) btn.textContent = e.data === 1 ? '⏸' : '▶';
+                if (e.data === 1 && !captionsEnabled) {
+                  applyCaptionState(e.target, false);
+                }
               },
             },
           });
@@ -629,6 +668,19 @@ const SUPABASE_ANON_KEY = '...';</pre>
             ev.target.textContent = `${currentPlaybackRate}x`;
           });
 
+          document.getElementById('btn-cc')?.addEventListener('click', (ev) => {
+            captionsEnabled = !captionsEnabled;
+            const b = ev.currentTarget;
+            if (captionsEnabled) {
+              b.className = 'px-2 py-0.5 rounded font-mono font-bold text-[11px] border bg-blue-600 text-white border-blue-500';
+              b.title = '字幕をOFFにする';
+            } else {
+              b.className = 'px-2 py-0.5 rounded font-mono font-bold text-[11px] border text-slate-400 border-slate-700 hover:bg-slate-700 hover:text-white';
+              b.title = '字幕をONにする';
+            }
+            applyCaptionState(ytPlayer, captionsEnabled);
+          });
+
           document.getElementById('btn-mute')?.addEventListener('click', (ev) => {
             if (!ytPlayer) return;
             if (ytPlayer.isMuted?.()) {
@@ -658,7 +710,6 @@ const SUPABASE_ANON_KEY = '...';</pre>
             }
             if (labelEl) labelEl.textContent = `${formatTime(cur)} / ${formatTime(dur)}`;
 
-            // 現在の秒数に合う補足ノートをハイライト
             let activeIdx = -1;
             for (let i = 0; i < currentNotes.length; i++) {
               if (currentNotes[i].timestamp_sec <= cur + 0.5) activeIdx = i;
@@ -671,7 +722,7 @@ const SUPABASE_ANON_KEY = '...';</pre>
         });
       }
 
-      renderShell();
+            renderShell();
     }
 
     renderRoute();
