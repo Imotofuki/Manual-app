@@ -90,6 +90,41 @@
     }
     window.addEventListener('popstate', renderRoute);
 
+    let lastViewerSeek = null;
+    function seekViewerBy(deltaSec) {
+      if (!ytPlayer?.getCurrentTime) return;
+      const now = Date.now();
+      let base = (lastViewerSeek && now - lastViewerSeek.at < 800)
+        ? lastViewerSeek.target
+        : (ytPlayer.getCurrentTime() || 0);
+      const dur = ytPlayer.getDuration?.() || 0;
+      let target = Math.max(0, base + deltaSec);
+      if (dur > 0) target = Math.min(dur, target);
+      lastViewerSeek = { target, at: now };
+      ytPlayer.seekTo?.(target, true);
+    }
+
+    window.addEventListener('keydown', (e) => {
+      if (!ytPlayer || e.isComposing) return;
+      const target = e.target;
+      const tag = target?.tagName?.toLowerCase();
+      const inputType = tag === 'input' ? target.type : '';
+      const isTextInput =
+        tag === 'textarea' ||
+        tag === 'select' ||
+        (tag === 'input' && !['range', 'checkbox', 'radio', 'button', 'submit', 'file'].includes(inputType));
+      if (isTextInput) return;
+
+      if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        e.preventDefault();
+        seekViewerBy(e.key === 'ArrowLeft' ? -5 : 5);
+      } else if (e.code === 'Space' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        e.preventDefault();
+        if (ytPlayer.getPlayerState?.() === 1) ytPlayer.pauseVideo();
+        else ytPlayer.playVideo?.();
+      }
+    });
+
     // YouTube プレイヤー状態管理
     let ytPlayer = null;
     let ytTimer = null;
